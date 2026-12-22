@@ -2137,6 +2137,17 @@ impl ClockHardware {
         Ok(())
     }
 
+    /// Pad calibration registers, in the order the original driver reads them ahead of each script.
+    #[inline(never)]
+    fn read_pad_cal(io: &mut PmuIo<'_, '_>) -> Result<gp10x_mclk_p0::PadCal, NvStatus> {
+        Ok(gp10x_mclk_p0::PadCal {
+            b04: io.register_checked(0x009a_0b04)?,
+            b14: io.register_checked(0x009a_0b14)?,
+            b08: io.register_checked(0x009a_0b08)?,
+            b18: io.register_checked(0x009a_0b18)?,
+        })
+    }
+
     /// Scope of the MCLK switch, cached after the first conclusive answer. `Ok(false)` is a
     /// board outside the observed scope; nothing has been written and nothing is latched.
     #[inline(never)]
@@ -2185,7 +2196,8 @@ impl ClockHardware {
             Self::write_pairs(io, &writes)?;
         }
         io.write_register(0x0013_7300, 0x2000_0103)?;
-        let n1 = self.write_seq_words(|w| gp10x_mclk_p0::build_seq1_init_p8(active_subp0, w))?;
+        let pads = Self::read_pad_cal(io)?;
+        let n1 = self.write_seq_words(|w| gp10x_mclk_p0::build_seq1_init_p8(active_subp0, pads, w))?;
         self.run_seq_words(io, transport, n1, 1)?;
         Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
         Self::write_fbpa_050_all(io, false)?;
@@ -2219,18 +2231,16 @@ impl ClockHardware {
             io.write_register(0x0013_7300, 0x2000_0103)?;
             let dram_coeff = io.register_checked(0x0013_2004)?;
             let pad_b00 = io.register_checked(0x009a_0b00)?;
-            let pad_b08 = io.register_checked(0x009a_0b08)?;
-            let pad_b18 = io.register_checked(0x009a_0b18)?;
+            let pads = Self::read_pad_cal(io)?;
             let mrs14 = io.register_checked(0x009a_035c)?;
             io.note(0x4c47_01d5, dram_coeff);
-            io.note(0x4c47_01d9, pad_b08);
-            io.note(0x4c47_01da, pad_b18);
+            io.note(0x4c47_01d9, pads.b08);
+            io.note(0x4c47_01da, pads.b18);
             let n2 = self.write_seq_words(|w| {
                 gp10x_mclk_p0::build_seq2_p8_to_p0(
                     active_subp0,
                     pad_b00,
-                    pad_b08,
-                    pad_b18,
+                    pads,
                     dram_coeff,
                     mrs14,
                     w,
@@ -2285,10 +2295,9 @@ impl ClockHardware {
             Self::write_fbpa_050_all(io, false)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
             io.write_register(0x0013_7300, 0x2000_0103)?;
-            let pad_b08 = io.register_checked(0x009a_0b08)?;
-            let pad_b18 = io.register_checked(0x009a_0b18)?;
+            let pads = Self::read_pad_cal(io)?;
             let n3 = Self::write_seq_words_in(seq_buf, |w| {
-                gp10x_mclk_p0::build_seq3_p0_to_p5(active_subp0, pad_b08, pad_b18, w)
+                gp10x_mclk_p0::build_seq3_p0_to_p5(active_subp0, pads, w)
             })?;
             Self::run_seq_words_in(seq_buf, io, transport, n3, 3)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P5)?;
@@ -2301,8 +2310,9 @@ impl ClockHardware {
             Self::write_fbpa_050_all(io, false)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
             io.write_register(0x0013_7300, 0x2000_0103)?;
+            let pads = Self::read_pad_cal(io)?;
             let n4 = Self::write_seq_words_in(seq_buf, |w| {
-                gp10x_mclk_p0::build_seq4_p5_to_p8(active_subp0, w)
+                gp10x_mclk_p0::build_seq4_p5_to_p8(active_subp0, pads, w)
             })?;
             Self::run_seq_words_in(seq_buf, io, transport, n4, 4)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;

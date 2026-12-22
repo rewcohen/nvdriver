@@ -137,14 +137,14 @@
   },
   "pad_registers": {
     "observation": "Ahead of each of the 16 scripts the original driver reads 0x9a0b04, 0x9a0b14, 0x9a0b08 and 0x9a0b18 (four consecutive trace lines, 64 reads, no host write to any of them). Every pad register a script writes gets the low 16 bits just read from that same register under the script's upper half (0x3333 or 0x5555). This held for all 16 scripts.",
-    "difference_from_the_builders": "The builders take 0x9a0b08 and 0x9a0b18 as inputs and keep their low halves, but write 0x33330000 / 0x55550000 to 0x9a0b04 and 0x9a0b14. On this board those two registers read non-zero low halves at every script, so every modelled script differs from the builder output in those words. The SEQ1 and SEQ4 '(0x9a0b14, value)' pair is the same read-and-write-back of 0x9a0b14.",
+    "difference_from_the_builders": "Until the builders took all four pad registers as inputs, they wrote 0x33330000 / 0x55550000 to 0x9a0b04 and 0x9a0b14 and left out the SEQ1 and SEQ4 (0x9a0b14, value) pair. The builder_words, builder_fnv1a_32, words_that_differ and difference fields per script describe those earlier builders.",
     "note": "0x9a0b14 and 0x9a0b18 read the same value in all 16 reads, from 0x....f3f3 ahead of the first script to 0x....eaea ahead of the last. The values per script are in decoded_seq_scripts."
   },
   "decoded_seq_scripts": {
     "note": "Scripts were rebuilt from the 8-byte writes to the PMU super-surface (BAR3 offset 0x210f60 on this board). Headless means without the 13-word PDISP preamble, the (0x00020034, 0x0000000d) pair and the 0x62c000 write of the last block, whose count word is reduced to match: 17 words, as in the existing summary. fnv1a_32 and sha256 are of the trace's own headless stream as little-endian u32 words, not of the builder output. Builder streams were made with build_seq*(active_subp0=0x2f, ...) fed the 0x9a0b08, 0x9a0b18 and 0x132004 values read ahead of the script.",
-    "result": "No script of this trace equals the builder output word for word. The four SEQ2 and SEQ3 instances the builders model differ in exactly two words each, the low halves of 0x9a0b04 and 0x9a0b14 (see pad_registers). The three SEQ1 and SEQ4 instances equal the builder output once their one extra 0x9a0b14 pair is removed. The per-FBP parts (subpartition list, training masks) match in all seven.",
+    "result": "Fed the pad values read ahead of each script, the builders reproduce all seven SEQ1..SEQ4 instances of this trace word for word (headless).",
     "correction": "The first version of this summary, and the pull request text with it, said the second SEQ2 instance matched apart from preamble and tail. That was wrong: it differs in the same two words as the first.",
-    "pinned_by_test": "fbp4_seq2_and_seq3_match_the_msi_trace_except_two_pad_words in gp10x_mclk_p0.rs rebuilds the SEQ2 at lines 1796416-1796599 and the SEQ3 at lines 1099313-1099494, checks builder_fnv1a_32, sets the two pad words to the trace's values and checks fnv1a_32.",
+    "pinned_by_test": "fbp4_scripts_are_bit_identical_to_the_msi_trace in gp10x_mclk_p0.rs rebuilds all seven modelled scripts and checks headless_words and fnv1a_32.",
     "scripts": [
       {
         "trace": "original-mmiotrace-gp102-mclk-p0-msi-fbp4",

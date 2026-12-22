@@ -272,12 +272,57 @@ pub const fn fbpa_050_rmw(current: u32, high_speed: bool) -> u32 {
     (current & 0xffff_00ff) | if high_speed { 0x0000_5000 } else { 0x0000_4400 }
 }
 
-/// Replaces the upper-16 pad calibration field of `0x9a0b08` / `0x9a0b18` (`0x3333` P0, `0x5555` P5/P8).
+/// Replaces the upper-16 pad calibration field of a pad register (`0x3333` P0, `0x5555` P5/P8).
 ///
 /// Evidence class: original-driver mmiotrace observation
 /// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:866759-866760,874586-874587,1044300-1044301`).
 pub const fn pad_cal_rmw(current: u32, upper16: u16) -> u32 {
     (current & 0x0000_ffff) | ((upper16 as u32) << 16)
+}
+
+/// The four FBIO pad calibration registers, sampled by the caller right before a script is built.
+///
+/// The original driver reads them in this order ahead of every script and writes the low half it
+/// read back to each register the script programs.
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0-msi-fbp4-summary.json`, 16 scripts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadCal {
+    /// `0x9a0b04`.
+    pub b04: u32,
+    /// `0x9a0b14`.
+    pub b14: u32,
+    /// `0x9a0b08`.
+    pub b08: u32,
+    /// `0x9a0b18`.
+    pub b18: u32,
+}
+
+impl PadCal {
+    /// Pad writes of a script that changes the pad speed field (`SEQ2`, `SEQ3`).
+    const fn switch_writes(self, upper16: u16) -> [(u32, u32); 4] {
+        [
+            (0x009a_0b04, pad_cal_rmw(self.b04, upper16)),
+            (0x009a_0b14, pad_cal_rmw(self.b14, upper16)),
+            (0x009a_0b08, pad_cal_rmw(self.b08, upper16)),
+            (0x009a_0b18, pad_cal_rmw(self.b18, upper16)),
+        ]
+    }
+
+    /// The `0x9a0b14` write-back of a script that keeps the pad speed field (`SEQ1`, `SEQ4`).
+    ///
+    /// Observed: the FBP4 board carries the pair and reads a non-zero low half; the FBP0 board's
+    /// scripts do not carry it. Inferred: the low half decides. The FBP0 scripts write a zero
+    /// low half to `0x9a0b14` in `SEQ2` and `SEQ3`, which fits a zero read there, but that
+    /// board's reads are not recorded in its summary.
+    const fn keep_write(self) -> Option<(u32, u32)> {
+        if self.b14 & 0xffff == 0 {
+            None
+        } else {
+            Some((0x009a_0b14, pad_cal_rmw(self.b14, 0x5555)))
+        }
+    }
 }
 
 pub fn build_seq_rpc(script_bytes: u32) -> [u8; 0x20] {
@@ -408,6 +453,21 @@ impl<'a> SeqBuilder<'a> {
         }
     }
 
+    /// One list: `prefix`, then `extra` if there is one, then `suffix`.
+    fn write_list_with_optional(
+        &mut self,
+        prefix: &[(u32, u32)],
+        extra: Option<(u32, u32)>,
+        suffix: &[(u32, u32)],
+    ) {
+        let total = prefix.len() + usize::from(extra.is_some()) + suffix.len();
+        self.push((((1 + 2 * total) as u32) << 16) | 0x0021);
+        for &(reg, val) in prefix.iter().chain(extra.iter()).chain(suffix) {
+            self.push(reg);
+            self.push(val);
+        }
+    }
+
     fn write_list_with_subp(
         &mut self,
         prefix: &[(u32, u32)],
@@ -489,7 +549,7 @@ pub fn build_probe_fb_stop(out: &mut [u32]) -> Option<usize> {
 /// Evidence class: original-driver mmiotrace observation
 /// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:866797-866902`,
 /// kick `L867164`, headless omits PDISP vblank preamble and `0x62c000`).
-pub fn build_seq1_init_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
+pub fn build_seq1_init_p8(active_subp0: u8, pads: PadCal, out: &mut [u32]) -> Option<usize> {
     let mut b = SeqBuilder::new(out);
     b.fb_stop(true);
     b.write_list_with_subp(
@@ -532,7 +592,11 @@ pub fn build_seq1_init_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
         (0x009a_0824, 0x4084_8fe7),
     ]);
     b.wait_ns_13(300);
-    b.write_list(&[(0x009a_08e0, 0x0000_0000), (0x009a_0090, 0x4000_007e)]);
+    b.write_list_with_optional(
+        &[(0x009a_08e0, 0x0000_0000)],
+        pads.keep_write(),
+        &[(0x009a_0090, 0x4000_007e)],
+    );
     b.wait_ns(2_000);
     b.write_list(&[
         (0x009a_0314, 0x0000_0001),
@@ -576,14 +640,12 @@ pub const DRAMPLL_COEFF_P0: u32 = 0x0001_1401;
 pub fn build_seq2_p8_to_p0(
     active_subp0: u8,
     pad_b00: u32,
-    pad_b08: u32,
-    pad_b18: u32,
+    pads: PadCal,
     dram_coeff: u32,
     mrs14: u32,
     out: &mut [u32],
 ) -> Option<usize> {
-    let b08_p0 = pad_cal_rmw(pad_b08, 0x3333);
-    let b18_p0 = pad_cal_rmw(pad_b18, 0x3333);
+    let [b04, b14, b08, b18] = pads.switch_writes(0x3333);
     let mut b = SeqBuilder::new(out);
     b.fb_stop(true);
     b.write_list(&[
@@ -695,10 +757,10 @@ pub fn build_seq2_p8_to_p0(
         (0x009a_0394, 0x0000_3848),
         (0x009a_0508, 0x8000_0001),
         (0x009a_082c, 0x0005_8000),
-        (0x009a_0b04, 0x3333_0000),
-        (0x009a_0b14, 0x3333_0000),
-        (0x009a_0b08, b08_p0),
-        (0x009a_0b18, b18_p0),
+        b04,
+        b14,
+        b08,
+        b18,
         (0x009a_08d0, 0x000f_000f),
         (0x009a_0090, 0x4000_007e),
     ]);
@@ -761,14 +823,8 @@ pub fn build_seq2_p8_to_p0(
 /// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1044352-1044533`,
 /// kick `L1044795`, cross-checked against Cycle 4 `L4064439`; headless omits
 /// PDISP vblank preamble and `0x62c000`).
-pub fn build_seq3_p0_to_p5(
-    active_subp0: u8,
-    pad_b08: u32,
-    pad_b18: u32,
-    out: &mut [u32],
-) -> Option<usize> {
-    let b08_p5 = pad_cal_rmw(pad_b08, 0x5555);
-    let b18_p5 = pad_cal_rmw(pad_b18, 0x5555);
+pub fn build_seq3_p0_to_p5(active_subp0: u8, pads: PadCal, out: &mut [u32]) -> Option<usize> {
+    let [b04, b14, b08, b18] = pads.switch_writes(0x5555);
     let mut b = SeqBuilder::new(out);
     b.fb_stop(true);
     b.write_list_with_subp(
@@ -863,10 +919,10 @@ pub fn build_seq3_p0_to_p5(
         (0x009a_0394, 0x0000_3041),
         (0x009a_0508, 0x8000_000a),
         (0x009a_082c, 0x0015_0000),
-        (0x009a_0b04, 0x5555_0000),
-        (0x009a_0b14, 0x5555_0000),
-        (0x009a_0b08, b08_p5),
-        (0x009a_0b18, b18_p5),
+        b04,
+        b14,
+        b08,
+        b18,
         (0x009a_08d0, 0x0033_0033),
         (0x009a_0090, 0x4000_007e),
     ]);
@@ -920,7 +976,7 @@ pub fn build_seq3_p0_to_p5(
 /// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1083752-1083877`,
 /// kick `L1084139`, cross-checked against Cycle 4 `L4098763`; headless omits
 /// PDISP vblank preamble and `0x62c000`).
-pub fn build_seq4_p5_to_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
+pub fn build_seq4_p5_to_p8(active_subp0: u8, pads: PadCal, out: &mut [u32]) -> Option<usize> {
     let mut b = SeqBuilder::new(out);
     b.fb_stop(true);
     b.write_list_with_subp(
@@ -974,17 +1030,20 @@ pub fn build_seq4_p5_to_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
         (0x009a_0824, 0x4084_8fe7),
     ]);
     b.wait_ns_13(300);
-    b.write_list(&[
-        (0x009a_0248, 0x0514_4444),
-        (0x009a_0290, 0x040c_170a),
-        (0x009a_0294, 0x2411_0289),
-        (0x009a_0298, 0xaa04_0311),
-        (0x009a_02cc, 0x0a01_3900),
-        (0x009a_0808, 0x4800_0070),
-        (0x009a_024c, 0x0504_062b),
-        (0x009a_08e0, 0x0000_0000),
-        (0x009a_0090, 0x4000_007e),
-    ]);
+    b.write_list_with_optional(
+        &[
+            (0x009a_0248, 0x0514_4444),
+            (0x009a_0290, 0x040c_170a),
+            (0x009a_0294, 0x2411_0289),
+            (0x009a_0298, 0xaa04_0311),
+            (0x009a_02cc, 0x0a01_3900),
+            (0x009a_0808, 0x4800_0070),
+            (0x009a_024c, 0x0504_062b),
+            (0x009a_08e0, 0x0000_0000),
+        ],
+        pads.keep_write(),
+        &[(0x009a_0090, 0x4000_007e)],
+    );
     b.wait_ns(2_000);
     b.write_list(&[
         (0x009a_0314, 0x0000_0001),
@@ -1038,10 +1097,8 @@ pub const TRACED_ACTIVE_SUBP0: u8 = 0x3e;
 /// that board skip `0x910910` and poll `0x910974` with mask `0x0c`, as the builders do for
 /// `0x2f`.
 ///
-/// "Traced" is not "identical": on that board the original driver writes live low halves to
-/// `0x9a0b04` and `0x9a0b14` where the builders write `0x33330000` or `0x55550000`, and its
-/// `SEQ1` and `SEQ4` carry one `0x9a0b14` pair the builders do not emit. Neither depends on
-/// which FBP is fused. The differences are listed per script in the summary.
+/// Fed the pad values read ahead of each script ([`PadCal`]), the builders reproduce all seven
+/// `SEQ1..SEQ4` scripts of that trace word for word (headless).
 ///
 /// Evidence class: original-driver mmiotrace observation (NVIDIA 580.178.04 on GP102
 /// `10de:1b06` subsystem `1462:3602`, load-driven P8 -> P0 -> P5 -> P8, two cycles;
@@ -1839,6 +1896,25 @@ mod tests {
         assert_eq!(w95[9], (0x009a_091c, 0x5555_5555));
     }
 
+    /// Pad reads for the FBP0 board. `b08`/`b18` are from its trace; the zero low halves of
+    /// `b04`/`b14` are inferred from what its scripts write.
+    fn pads_fbp0(upper16: u16, b08: u32, b18: u32) -> PadCal {
+        let zero_low = u32::from(upper16) << 16;
+        PadCal {
+            b04: zero_low,
+            b14: zero_low,
+            b08,
+            b18,
+        }
+    }
+
+    const PADS_ZERO_LOW: PadCal = PadCal {
+        b04: 0x5555_0000,
+        b14: 0x5555_0000,
+        b08: 0x5555_0000,
+        b18: 0x5555_0000,
+    };
+
     #[test]
     fn seq_scripts_valid_and_exact_sizes_for_11_subpartitions() {
         let mut buf = [0u32; SEQ_MAX_WORDS];
@@ -1852,15 +1928,14 @@ mod tests {
         validate_seq_stream(&buf[..n_fb]);
         assert_eq!(n_fb, 10);
 
-        let n1 = build_seq1_init_p8(active_subp0, &mut buf).unwrap();
+        let n1 = build_seq1_init_p8(active_subp0, PADS_ZERO_LOW, &mut buf).unwrap();
         validate_seq_stream(&buf[..n1]);
         assert_eq!(n1, 209 - 17);
 
         let n2 = build_seq2_p8_to_p0(
             active_subp0,
             PAD_CAL_CFG_STOCK,
-            0x5555_d4eb,
-            0x5555_e4e4,
+            pads_fbp0(0x5555, 0x5555_d4eb, 0x5555_e4e4),
             DRAMPLL_COEFF_P0,
             MRS14_STOCK,
             &mut buf,
@@ -1884,7 +1959,12 @@ mod tests {
             .windows(2)
             .any(|w| w == [0x0017_e298, 0x1551_1554]));
 
-        let n3 = build_seq3_p0_to_p5(active_subp0, 0x3333_d4ea, 0x3333_e3e3, &mut buf).unwrap();
+        let n3 = build_seq3_p0_to_p5(
+            active_subp0,
+            pads_fbp0(0x3333, 0x3333_d4ea, 0x3333_e3e3),
+            &mut buf,
+        )
+        .unwrap();
         validate_seq_stream(&buf[..n3]);
         assert_eq!(n3, 362 - 17);
         assert!(buf[..n3]
@@ -1900,7 +1980,7 @@ mod tests {
             .windows(2)
             .any(|w| w == [0x0017_e298, 0x0000_0000]));
 
-        let n4 = build_seq4_p5_to_p8(active_subp0, &mut buf).unwrap();
+        let n4 = build_seq4_p5_to_p8(active_subp0, PADS_ZERO_LOW, &mut buf).unwrap();
         validate_seq_stream(&buf[..n4]);
         assert_eq!(n4, 251 - 17);
         assert!(buf[..n4]
@@ -1917,7 +1997,7 @@ mod tests {
             let active_subp0 = FBP_MASK & !(1u8 << off);
             let fused_910 = 0x0090_0910 + (off as u32) * FBP_STRIDE;
 
-            let n1 = build_seq1_init_p8(active_subp0, &mut buf).unwrap();
+            let n1 = build_seq1_init_p8(active_subp0, PADS_ZERO_LOW, &mut buf).unwrap();
             validate_seq_stream(&buf[..n1]);
             assert_eq!(n1, 209 - 17);
             assert!(!buf[..n1].contains(&fused_910));
@@ -1925,8 +2005,7 @@ mod tests {
             let n2 = build_seq2_p8_to_p0(
                 active_subp0,
                 PAD_CAL_CFG_STOCK,
-                0x5555_d4eb,
-                0x5555_e4e4,
+                pads_fbp0(0x5555, 0x5555_d4eb, 0x5555_e4e4),
                 DRAMPLL_COEFF_P0,
                 MRS14_STOCK,
                 &mut buf,
@@ -1936,12 +2015,17 @@ mod tests {
             assert_eq!(n2, 362 - 17);
             assert!(!buf[..n2].contains(&fused_910));
 
-            let n3 = build_seq3_p0_to_p5(active_subp0, 0x3333_d4ea, 0x3333_e3e3, &mut buf).unwrap();
+            let n3 = build_seq3_p0_to_p5(
+                active_subp0,
+                pads_fbp0(0x3333, 0x3333_d4ea, 0x3333_e3e3),
+                &mut buf,
+            )
+            .unwrap();
             validate_seq_stream(&buf[..n3]);
             assert_eq!(n3, 362 - 17);
             assert!(!buf[..n3].contains(&fused_910));
 
-            let n4 = build_seq4_p5_to_p8(active_subp0, &mut buf).unwrap();
+            let n4 = build_seq4_p5_to_p8(active_subp0, PADS_ZERO_LOW, &mut buf).unwrap();
             validate_seq_stream(&buf[..n4]);
             assert_eq!(n4, 251 - 17);
             assert!(!buf[..n4].contains(&fused_910));
@@ -1964,14 +2048,13 @@ mod tests {
         let mut buf = [0u32; SEQ_MAX_WORDS];
         let active_subp0 = 0x3e;
 
-        let n1 = build_seq1_init_p8(active_subp0, &mut buf).unwrap();
+        let n1 = build_seq1_init_p8(active_subp0, PADS_ZERO_LOW, &mut buf).unwrap();
         assert_eq!(fnv1a_words(&buf[..n1]), 0x49ef_c8eb);
 
         let n2 = build_seq2_p8_to_p0(
             active_subp0,
             PAD_CAL_CFG_STOCK,
-            0x5555_d4eb,
-            0x5555_e4e4,
+            pads_fbp0(0x5555, 0x5555_d4eb, 0x5555_e4e4),
             DRAMPLL_COEFF_P0,
             MRS14_STOCK,
             &mut buf,
@@ -1979,82 +2062,76 @@ mod tests {
         .unwrap();
         assert_eq!(fnv1a_words(&buf[..n2]), 0xe938_41ef);
 
-        let n3 = build_seq3_p0_to_p5(active_subp0, 0x3333_d4ea, 0x3333_e3e3, &mut buf).unwrap();
-        assert_eq!(fnv1a_words(&buf[..n3]), 0x7a96_6151);
-
-        let n4 = build_seq4_p5_to_p8(active_subp0, &mut buf).unwrap();
-        assert_eq!(fnv1a_words(&buf[..n4]), 0x5b59_dd08);
-    }
-
-    /// Sets the value of the one `(reg, from)` pair in `words` to `to`.
-    fn patch_pair(words: &mut [u32], reg: u32, from: u32, to: u32) {
-        let mut hits = 0;
-        for i in 0..words.len() - 1 {
-            if words[i] == reg && words[i + 1] == from {
-                words[i + 1] = to;
-                hits += 1;
-            }
-        }
-        assert_eq!(hits, 1, "{reg:#x}");
-    }
-
-    /// The `0x2f` scripts against the MSI `1462:3602` trace
-    /// (`reports/original-mmiotrace-gp102-mclk-p0-msi-fbp4-summary.json`).
-    ///
-    /// No script of that trace equals the builder output: the original driver keeps the low
-    /// half it read from `0x9a0b04` and `0x9a0b14`, and the builders write zero there. With
-    /// those two words set to the trace's values the streams are identical, which is what the
-    /// second hash of each pair checks.
-    #[test]
-    fn fbp4_seq2_and_seq3_match_the_msi_trace_except_two_pad_words() {
-        let mut buf = [0u32; SEQ_MAX_WORDS];
-        let active_subp0 = TRACED_ACTIVE_SUBP0_FBP4;
-
-        // SEQ2, trace lines 1796416-1796599. Pads read at 1796362-1796365, `0x132004` read
-        // `0x00011201` at 1796326, so the script also programs the P0 coefficient.
-        let n2 = build_seq2_p8_to_p0(
+        let n3 = build_seq3_p0_to_p5(
             active_subp0,
-            PAD_CAL_CFG_STOCK,
-            0x5555_b9cc,
-            0x5555_eeee,
-            0x0001_1201,
-            MRS14_STOCK,
+            pads_fbp0(0x3333, 0x3333_d4ea, 0x3333_e3e3),
             &mut buf,
         )
         .unwrap();
-        validate_seq_stream(&buf[..n2]);
-        assert_eq!(n2, 364 - 17);
-        assert_eq!(fnv1a_words(&buf[..n2]), 0xdeba_f087);
-        patch_pair(&mut buf[..n2], 0x009a_0b04, 0x3333_0000, 0x3333_b5d3);
-        patch_pair(&mut buf[..n2], 0x009a_0b14, 0x3333_0000, 0x3333_eeee);
-        assert_eq!(fnv1a_words(&buf[..n2]), 0x47bf_2b93);
+        assert_eq!(fnv1a_words(&buf[..n3]), 0x7a96_6151);
 
-        // SEQ3, trace lines 1099313-1099494. Pads read at 1099259-1099262.
-        let n3 = build_seq3_p0_to_p5(active_subp0, 0x3333_cae2, 0x3333_f2f2, &mut buf).unwrap();
-        validate_seq_stream(&buf[..n3]);
-        assert_eq!(n3, 362 - 17);
-        assert_eq!(fnv1a_words(&buf[..n3]), 0xfe2e_1630);
-        patch_pair(&mut buf[..n3], 0x009a_0b04, 0x5555_0000, 0x5555_c5e8);
-        patch_pair(&mut buf[..n3], 0x009a_0b14, 0x5555_0000, 0x5555_f2f2);
-        assert_eq!(fnv1a_words(&buf[..n3]), 0x2c34_3e17);
+        let n4 = build_seq4_p5_to_p8(active_subp0, PADS_ZERO_LOW, &mut buf).unwrap();
+        assert_eq!(fnv1a_words(&buf[..n4]), 0x5b59_dd08);
+    }
+
+    /// All seven scripts of the MSI `1462:3602` trace that the builders model
+    /// (`reports/original-mmiotrace-gp102-mclk-p0-msi-fbp4-summary.json`), rebuilt from the
+    /// registers read ahead of each one. Hashes are of the trace's own headless streams.
+    #[test]
+    fn fbp4_scripts_are_bit_identical_to_the_msi_trace() {
+        let fbp4 = TRACED_ACTIVE_SUBP0_FBP4;
+        let pads = |b04, b14, b08, b18| PadCal { b04, b14, b08, b18 };
+        let p1 = pads(0x5555_b6d4, 0x5555_f3f3, 0x5555_bbce, 0x5555_f3f3);
+        let p3 = pads(0x3333_c5e8, 0x3333_f2f2, 0x3333_cae2, 0x3333_f2f2);
+        let p10 = pads(0x5555_b5d3, 0x5555_eeee, 0x5555_b9cc, 0x5555_eeee);
+        let p15 = pads(0x3333_b5d4, 0x3333_eaea, 0x3333_b9cd, 0x3333_eaea);
+        let p16 = pads(0x5555_b5d4, 0x5555_eaea, 0x5555_b9cd, 0x5555_eaea);
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        let mut check =
+            |line: u32, words: usize, hash: u32, build: &dyn Fn(&mut [u32]) -> Option<usize>| {
+                let n = build(&mut buf).unwrap();
+                validate_seq_stream(&buf[..n]);
+                assert_eq!(n, words, "trace line {line}");
+                assert_eq!(fnv1a_words(&buf[..n]), hash, "trace line {line}");
+            };
+        // `0x132004` read `0x00011201` ahead of both SEQ2 scripts (lines 937191, 1796326).
+        let seq2 = |p, w: &mut [u32]| {
+            build_seq2_p8_to_p0(fbp4, PAD_CAL_CFG_STOCK, p, 0x0001_1201, MRS14_STOCK, w)
+        };
+        check(929_773, 194, 0xc979_2c4a, &|w| {
+            build_seq1_init_p8(fbp4, p1, w)
+        });
+        check(937_281, 347, 0x102f_5229, &|w| seq2(p1, w));
+        check(1_099_313, 345, 0x2c34_3e17, &|w| {
+            build_seq3_p0_to_p5(fbp4, p3, w)
+        });
+        check(1_686_575, 236, 0xcb16_fd4b, &|w| {
+            build_seq4_p5_to_p8(fbp4, p10, w)
+        });
+        check(1_796_416, 347, 0x47bf_2b93, &|w| seq2(p10, w));
+        check(1_995_689, 345, 0xdcd9_8d6d, &|w| {
+            build_seq3_p0_to_p5(fbp4, p15, w)
+        });
+        check(2_007_619, 236, 0x0a62_b413, &|w| {
+            build_seq4_p5_to_p8(fbp4, p16, w)
+        });
     }
 
     #[test]
     fn small_buffer_returns_none() {
         let mut tiny = [0u32; 8];
-        assert!(build_seq1_init_p8(0x3e, &mut tiny).is_none());
+        assert!(build_seq1_init_p8(0x3e, PADS_ZERO_LOW, &mut tiny).is_none());
         assert!(build_seq2_p8_to_p0(
             0x3e,
             PAD_CAL_CFG_STOCK,
-            0,
-            0,
+            PADS_ZERO_LOW,
             DRAMPLL_COEFF_P0,
             MRS14_STOCK,
             &mut tiny
         )
         .is_none());
-        assert!(build_seq3_p0_to_p5(0x3e, 0, 0, &mut tiny).is_none());
-        assert!(build_seq4_p5_to_p8(0x3e, &mut tiny).is_none());
+        assert!(build_seq3_p0_to_p5(0x3e, PADS_ZERO_LOW, &mut tiny).is_none());
+        assert!(build_seq4_p5_to_p8(0x3e, PADS_ZERO_LOW, &mut tiny).is_none());
     }
 
     #[test]
@@ -2063,8 +2140,7 @@ mod tests {
         let n_cold = build_seq2_p8_to_p0(
             0x3e,
             PAD_CAL_CFG_STOCK,
-            0x5555_0000,
-            0x5555_0000,
+            PADS_ZERO_LOW,
             0x0001_0801,
             MRS14_STOCK,
             &mut buf,
@@ -2089,8 +2165,7 @@ mod tests {
         let n_cold = build_seq2_p8_to_p0(
             0x3e,
             0x0122_2206,
-            0x5555_0000,
-            0x5555_0000,
+            PADS_ZERO_LOW,
             0x0001_0801,
             0x00e0_0802,
             &mut buf,
